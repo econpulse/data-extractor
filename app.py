@@ -403,6 +403,7 @@ def server(input, output, session):
                     y_axis=y_ax,  # type: ignore[arg-type]
                     is_bar=rs.is_bar,
                     is_scatter=rs.is_scatter,
+                    is_horizontal=rs.is_horizontal,
                 )
             )
         return renamed

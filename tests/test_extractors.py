@@ -383,3 +383,246 @@ def test_svg_dotplot_and_line_combo_extraction():
     assert modes["Trendlinie"] == "lines+markers"
     assert modes["Messpunkte"] == "markers"
     assert modes["Sondermarker"] == "markers"
+
+
+def test_highcharts_svg_line_spline_tracker_and_navigator():
+    html = """<div class="highcharts-container" id="hc-1">
+    <svg class="highcharts-root" xmlns="http://www.w3.org/2000/svg" width="800" height="400" viewBox="0 0 800 400">
+      <desc>Created with Highcharts 11.4.0</desc>
+      <defs>
+        <clipPath id="hc-clip"><rect x="0" y="0" width="600" height="250" fill="none"/></clipPath>
+      </defs>
+      <rect class="highcharts-background" fill="#ffffff" x="0" y="0" width="800" height="400"/>
+      <rect class="highcharts-plot-background" fill="none" x="80" y="50" width="600" height="250"/>
+      <g class="highcharts-grid highcharts-yaxis-grid">
+        <path class="highcharts-grid-line" fill="none" stroke="#e6e6e6" d="M 80 300.5 L 680 300.5"/>
+        <path class="highcharts-grid-line" fill="none" stroke="#e6e6e6" d="M 80 175.5 L 680 175.5"/>
+        <path class="highcharts-grid-line" fill="none" stroke="#e6e6e6" d="M 80 50.5 L 680 50.5"/>
+      </g>
+      <g class="highcharts-series-group">
+        <g class="highcharts-series highcharts-series-0 highcharts-line-series" transform="translate(80,50)" clip-path="url(#hc-clip)">
+          <path class="highcharts-graph" fill="none" stroke="#7cb5ec" stroke-width="2" d="M 0 250 L 300 125 L 600 0"/>
+          <path class="highcharts-tracker-line" fill="none" stroke="rgba(192,192,192,0.0001)" stroke-width="22" d="M 0 250 L 300 125 L 600 0"/>
+        </g>
+        <g class="highcharts-markers highcharts-series-0 highcharts-line-series" transform="translate(80,50)">
+          <path class="highcharts-point" fill="#7cb5ec" d="M 0 254 A 4 4 0 1 1 0.003 253.999 Z"/>
+          <path class="highcharts-point" fill="#7cb5ec" d="M 300 129 A 4 4 0 1 1 300.003 128.999 Z"/>
+          <path class="highcharts-point" fill="#7cb5ec" d="M 600 4 A 4 4 0 1 1 600.003 3.999 Z"/>
+        </g>
+        <g class="highcharts-series highcharts-series-1 highcharts-spline-series" transform="translate(80,50)" clip-path="url(#hc-clip)">
+          <path class="highcharts-graph" fill="none" stroke="#434348" stroke-width="2" d="M 0 200 C 100 200 200 50 300 50 C 400 50 500 150 600 150"/>
+        </g>
+      </g>
+      <g class="highcharts-navigator">
+        <g class="highcharts-navigator-series">
+          <path class="highcharts-graph" fill="none" stroke="#7cb5ec" d="M 80 370 L 380 350 L 680 360"/>
+        </g>
+      </g>
+      <text class="highcharts-title" x="400" y="24" text-anchor="middle">Kreditvolumen Schweiz</text>
+      <g class="highcharts-legend" transform="translate(220,360)">
+        <g class="highcharts-legend-item highcharts-line-series highcharts-series-0" transform="translate(8,3)">
+          <path class="highcharts-graph" fill="none" stroke="#7cb5ec" d="M 0 11 L 16 11"/>
+          <text x="21" y="15">Festhypotheken</text>
+        </g>
+        <g class="highcharts-legend-item highcharts-spline-series highcharts-series-1" transform="translate(160,3)">
+          <path class="highcharts-graph" fill="none" stroke="#434348" d="M 0 11 L 16 11"/>
+          <text x="21" y="15">SARON</text>
+        </g>
+      </g>
+      <g class="highcharts-axis-labels highcharts-xaxis-labels">
+        <text x="80" y="320" text-anchor="middle">Jan '24</text>
+        <text x="380" y="320" text-anchor="middle">Jul</text>
+        <text x="680" y="320" text-anchor="middle"><tspan>1.</tspan><tspan x="680" dy="14">Jan</tspan><tspan x="680" dy="14">2025</tspan></text>
+      </g>
+      <g class="highcharts-axis-labels highcharts-yaxis-labels">
+        <text x="65" y="305" text-anchor="end">0k</text>
+        <text x="65" y="180" text-anchor="end">50k</text>
+        <text x="65" y="55" text-anchor="end">100k</text>
+      </g>
+      <text class="highcharts-credits" x="790" y="395" text-anchor="end">Highcharts.com</text>
+    </svg>
+    </div>"""
+
+    cands = extract_from_markup(html, label_prefix="HC")
+    assert len(cands) == 1
+    cand = cands[0]
+    assert "Kreditvolumen Schweiz" in cand.label
+    assert len(cand.raw_series) == 2
+    assert [s.name for s in cand.raw_series] == ["Festhypotheken", "SARON"]
+    # Spline extracts exact 3 Bezier knot endpoints rather than oversampled curves
+    assert len(cand.raw_series[1].points) == 3
+
+    cal = cand.suggested_calibration
+    assert cal is not None
+    assert cal.x_type == "date"
+    assert cal.x_start == "2024-01-01"
+    assert cal.x_end == "2025-01-01"
+    assert abs(cal.y_min - 0.0) < 1.0
+    assert abs(cal.y_max - 100000.0) < 500.0
+
+    df, warns = calibrate_series(cand.raw_series, cal)
+    assert not warns
+    assert len(df) == 3
+    assert round(float(df["Festhypotheken"].iloc[0]), -2) == 0.0
+    assert round(float(df["Festhypotheken"].iloc[-1]), -2) == 100000.0
+    assert round(float(df["SARON"].iloc[1]), -2) == 80000.0
+
+
+def test_highcharts_svg_styled_mode_area_and_dual_yaxis():
+    svg = """<svg class="highcharts-root" width="700" height="350" viewBox="0 0 700 350">
+      <style>
+        .highcharts-color-0 { stroke: #2caffe; fill: #2caffe; }
+        .highcharts-color-1 { stroke: #544fc5; fill: #544fc5; }
+        .highcharts-area { fill-opacity: 0.4; stroke: none; }
+      </style>
+      <rect class="highcharts-plot-background" fill="none" x="70" y="40" width="540" height="240"/>
+      <g class="highcharts-series-group">
+        <g class="highcharts-series highcharts-series-0 highcharts-area-series highcharts-color-0" transform="translate(70,40)">
+          <path class="highcharts-area" d="M 0 240 L 270 120 L 540 0 L 540 240 L 0 240 Z"/>
+        </g>
+        <g class="highcharts-series highcharts-series-1 highcharts-line-series highcharts-color-1 highcharts-yaxis-1" transform="translate(70,40)">
+          <path class="highcharts-graph" fill="none" d="M 0 180 L 270 120 L 540 60"/>
+        </g>
+      </g>
+      <g class="highcharts-legend">
+        <g class="highcharts-legend-item highcharts-series-0"><text x="100" y="325">Rendite&nbsp;%</text></g>
+        <g class="highcharts-legend-item highcharts-series-1"><text x="260" y="325">Index&nbsp;Punkte</text></g>
+      </g>
+      <g class="highcharts-axis-labels highcharts-xaxis-labels">
+        <text x="70" y="300">2022</text>
+        <text x="610" y="300">2024</text>
+      </g>
+      <g class="highcharts-axis-labels highcharts-yaxis-labels">
+        <text x="55" y="284">0%</text>
+        <text x="55" y="44">10%</text>
+      </g>
+      <g class="highcharts-axis-labels highcharts-yaxis-labels">
+        <text x="625" y="284">0</text>
+        <text x="625" y="44">200</text>
+      </g>
+    </svg>"""
+
+    cand = parse_svg_to_candidate(svg, label="StyledHC")
+    assert len(cand.raw_series) == 2
+    assert cand.raw_series[0].color_hex == "#2caffe"
+    assert cand.raw_series[1].color_hex == "#544fc5"
+    assert cand.raw_series[1].y_axis == "secondary"
+    # Baseline closure points removed from .highcharts-area
+    assert len(cand.raw_series[0].points) == 3
+
+    cal = cand.suggested_calibration
+    assert cal is not None
+    assert cal.y2_enabled is True
+    assert abs(cal.y_min - 0.0) < 0.2
+    assert abs(cal.y_max - 10.0) < 0.2
+    assert abs(cal.y2_min - 0.0) < 1.0
+    assert abs(cal.y2_max - 200.0) < 1.0
+
+    df, warns = calibrate_series(cand.raw_series, cal)
+    assert not warns
+    assert round(float(df.iloc[0, 1]), 1) == 0.0
+    assert round(float(df.iloc[-1, 1]), 1) == 10.0
+    assert round(float(df.iloc[0, 2]), 1) == 50.0
+    assert round(float(df.iloc[-1, 2]), 1) == 150.0
+
+
+def test_highcharts_svg_column_negative_and_horizontal_bar():
+    col_svg = """<svg class="highcharts-root" xmlns="http://www.w3.org/2000/svg" width="600" height="340" viewBox="0 0 600 340">
+      <rect class="highcharts-plot-background" fill="none" x="70" y="40" width="480" height="220"/>
+      <g class="highcharts-series-group">
+        <g class="highcharts-series highcharts-series-0 highcharts-column-series" transform="translate(70,40)">
+          <rect class="highcharts-point" x="40" y="55" width="40" height="55" fill="#7cb5ec"/>
+          <rect class="highcharts-point" x="200" y="110" width="40" height="55" fill="#7cb5ec"/>
+          <rect class="highcharts-point" x="360" y="0" width="40" height="110" fill="#7cb5ec"/>
+        </g>
+      </g>
+      <g class="highcharts-legend">
+        <g class="highcharts-legend-item highcharts-series-0"><text x="200" y="315">Abweichung</text></g>
+      </g>
+      <g class="highcharts-axis-labels highcharts-xaxis-labels">
+        <text x="130" y="280">Q1</text>
+        <text x="290" y="280">Q2</text>
+        <text x="450" y="280">Q3</text>
+      </g>
+      <g class="highcharts-axis-labels highcharts-yaxis-labels">
+        <text x="55" y="264">-100</text>
+        <text x="55" y="154">0</text>
+        <text x="55" y="44">100</text>
+      </g>
+    </svg>"""
+    cand_col = parse_svg_to_candidate(col_svg, label="HC-Col")
+    assert cand_col.chart_type == "bar"
+    assert cand_col.raw_series[0].categories == ["Q1", "Q2", "Q3"]
+    df_col, _ = calibrate_series(cand_col.raw_series, cand_col.suggested_calibration)
+    assert list(df_col["Kategorie"]) == ["Q1", "Q2", "Q3"]
+    assert round(float(df_col["Abweichung"].iloc[0]), 1) == 50.0
+    assert round(float(df_col["Abweichung"].iloc[1]), 1) == -50.0
+    assert round(float(df_col["Abweichung"].iloc[2]), 1) == 100.0
+
+    # Inverted horizontal Highcharts bar chart
+    bar_svg = """<svg class="highcharts-root" xmlns="http://www.w3.org/2000/svg" width="600" height="320" viewBox="0 0 600 320">
+      <rect class="highcharts-plot-background" fill="none" x="100" y="40" width="440" height="200"/>
+      <g class="highcharts-series-group">
+        <g class="highcharts-series highcharts-series-0 highcharts-bar-series" transform="translate(100,40)">
+          <rect class="highcharts-point" x="0" y="20" width="220" height="30" fill="#2caffe"/>
+          <rect class="highcharts-point" x="0" y="90" width="352" height="30" fill="#2caffe"/>
+        </g>
+      </g>
+      <g class="highcharts-legend">
+        <g class="highcharts-legend-item highcharts-series-0"><text x="200" y="295">Anteil</text></g>
+      </g>
+      <g class="highcharts-axis-labels highcharts-xaxis-labels">
+        <text x="90" y="79" text-anchor="end">Zürich</text>
+        <text x="90" y="149" text-anchor="end">Basel</text>
+      </g>
+      <g class="highcharts-axis-labels highcharts-yaxis-labels">
+        <text x="100" y="260">0</text>
+        <text x="540" y="260">100</text>
+      </g>
+    </svg>"""
+    cand_bar = parse_svg_to_candidate(bar_svg, label="HC-Bar")
+    assert cand_bar.chart_type == "bar"
+    assert cand_bar.raw_series[0].is_horizontal is True
+    assert cand_bar.raw_series[0].categories == ["Zürich", "Basel"]
+    df_bar, _ = calibrate_series(cand_bar.raw_series, cand_bar.suggested_calibration)
+    assert list(df_bar["Kategorie"]) == ["Zürich", "Basel"]
+    assert round(float(df_bar["Anteil"].iloc[0]), 1) == 50.0
+    assert round(float(df_bar["Anteil"].iloc[1]), 1) == 80.0
+
+
+def test_highcharts_svg_unbound_prefixes_and_entities():
+    # Real-world pasted Highcharts DOM snippets often have unbound xlink:href / custom prefixes without xmlns declarations
+    raw_svg = """<svg class="highcharts-root" viewbox="0 0 600 300">
+      <defs>
+        <clipPath id="hc-c"><rect x="0" y="0" width="480" height="200"/></clipPath>
+      </defs>
+      <rect class="highcharts-plot-background" fill="none" x="60" y="30" width="480" height="200"/>
+      <use xlink:href="#hc-icon" hc:custom="1"/>
+      <ns0:meta foo="bar"/>
+      <g class="highcharts-series-group">
+        <g class="highcharts-series highcharts-series-0 highcharts-line-series" transform="translate(60,30)" clip-path="url(#hc-c)">
+          <path class="highcharts-graph" fill="none" stroke="#7cb5ec" stroke-width="2" d="M 0 200 L 240 100 L 480 0"/>
+        </g>
+      </g>
+      <g class="highcharts-legend">
+        <g class="highcharts-legend-item highcharts-series-0"><text x="100" y="275">S&P 500&nbsp;Index</text></g>
+      </g>
+      <g class="highcharts-axis-labels highcharts-xaxis-labels">
+        <text x="60" y="250">2022</text>
+        <text x="540" y="250">2024</text>
+      </g>
+      <g class="highcharts-axis-labels highcharts-yaxis-labels">
+        <text x="45" y="234">0</text>
+        <text x="45" y="34">100</text>
+      </g>
+    </svg>"""
+    cands = extract_from_markup(raw_svg, label_prefix="UnboundHC")
+    assert len(cands) == 1
+    cand = cands[0]
+    assert not any("konnte nicht geparst werden" in w for w in cand.warnings)
+    assert len(cand.raw_series) == 1
+    assert "S&P 500" in cand.raw_series[0].name
+    df, warns = calibrate_series(cand.raw_series, cand.suggested_calibration)
+    assert not warns
+    assert round(float(df.iloc[0, 1]), 1) == 0.0
+    assert round(float(df.iloc[-1, 1]), 1) == 100.0

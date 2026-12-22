@@ -101,15 +101,27 @@ def build_plotly_figure(
                 )
             )
         elif (rs is not None and rs.is_bar) or (rs is None and is_bar):
-            fig.add_trace(
-                go.Bar(
-                    x=x_vals,
-                    y=df[col],
-                    name=str(col),
-                    marker_color=color,
-                    yaxis=yaxis_ref,
+            if rs is not None and rs.is_horizontal:
+                fig.add_trace(
+                    go.Bar(
+                        x=df[col],
+                        y=x_vals,
+                        orientation="h",
+                        name=str(col),
+                        marker_color=color,
+                        yaxis=yaxis_ref,
+                    )
                 )
-            )
+            else:
+                fig.add_trace(
+                    go.Bar(
+                        x=x_vals,
+                        y=df[col],
+                        name=str(col),
+                        marker_color=color,
+                        yaxis=yaxis_ref,
+                    )
+                )
         else:
             fig.add_trace(
                 go.Scatter(

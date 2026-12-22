@@ -61,6 +61,7 @@ class RawSeries:
     y_axis: Literal["primary", "secondary"] = "primary"
     is_bar: bool = False
     is_scatter: bool = False
+    is_horizontal: bool = False
 
 
 @dataclass

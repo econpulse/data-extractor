@@ -12,6 +12,7 @@ from core.calibration import (
     extract_date_range_from_text,
     parse_flexible_date,
     parse_locale_number,
+    resolve_date_tick_sequence,
 )
 from core.exporter import export_csv_bytes, export_excel_bytes
 from core.models import CalibrationConfig, PlotBounds, RawSeries
@@ -23,6 +24,10 @@ def test_parse_locale_number():
     assert parse_locale_number("1.234,50") == 1234.5
     assert parse_locale_number("CHF 149.80") == 149.8
     assert parse_locale_number("−12,5%") == -12.5
+    assert parse_locale_number("10k") == 10000.0
+    assert parse_locale_number("-2.5k") == -2500.0
+    assert parse_locale_number("1,5 Mio.") == 1500000.0
+    assert parse_locale_number("500 bps") == 500.0
     assert parse_locale_number("") is None
 
 
@@ -30,6 +35,17 @@ def test_parse_flexible_date_and_range():
     assert parse_flexible_date("30.11.2026") == pd.Timestamp("2026-11-30")
     assert parse_flexible_date("1. Januar 2003") == pd.Timestamp("2003-01-01")
     assert parse_flexible_date("Q3 2025") == pd.Timestamp("2025-07-01")
+    assert parse_flexible_date("Jan '24") == pd.Timestamp("2024-01-01")
+    assert parse_flexible_date("15. Okt. '23") == pd.Timestamp("2023-10-15")
+    seq = resolve_date_tick_sequence(
+        [(10.0, "Nov"), (60.0, "Dez"), (110.0, "2025"), (160.0, "Feb")]
+    )
+    assert [ts.strftime("%Y-%m-%d") for _, ts in seq] == [
+        "2024-11-01",
+        "2024-12-01",
+        "2025-01-01",
+        "2025-02-01",
+    ]
     d1, d2 = extract_date_range_from_text(
         "Entwicklung der Agios 1. Januar 2003 bis 30. November 2026"
     )

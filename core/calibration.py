@@ -45,15 +45,34 @@ GERMAN_MONTHS: dict[str, int] = {
 
 
 def parse_locale_number(text: str) -> Optional[float]:
-    """Parse numbers in Swiss, German, or English formatting (e.g. -20%, 1'234.5, 1.234,5)."""
+    """Parse numbers in Swiss, German, or English formatting (e.g. -20%, 1'234.5, 1.234,5, 10k, 1.5M)."""
     if text is None:
         return None
-    s = str(text).strip()
-    if not s:
+    s = str(text).replace("\xa0", " ").replace("\u202f", " ").strip()
+    if not s or not re.search(r"\d", s):
         return None
-    # Replace unicode minus and remove common units/whitespace
+    # Replace unicode minus and apostrophe thousands separators, strip common currencies/units
     s = s.replace("\u2212", "-").replace("–", "-").replace("'", "").replace("\u2019", "")
-    s = re.sub(r"[%\sCHF€$bps]+", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"(?:CHF|EUR|USD|bps|[%€$])+", "", s, flags=re.IGNORECASE).strip()
+
+    # Check for trailing SI / Highcharts magnitude suffixes (k, Tsd., M, Mio., Mrd., B, bn)
+    multiplier = 1.0
+    mag_m = re.search(
+        r"([-+]?\d[\d.,\s]*?)\s*(mrd\.?|bn|b|mio\.?|m|tsd\.?|k)\s*$",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if mag_m:
+        suffix = mag_m.group(2).lower().rstrip(".")
+        if suffix in ("k", "tsd"):
+            multiplier = 1_000.0
+        elif suffix in ("m", "mio"):
+            multiplier = 1_000_000.0
+        elif suffix in ("mrd", "bn", "b"):
+            multiplier = 1_000_000_000.0
+        s = mag_m.group(1)
+
+    s = re.sub(r"\s+", "", s)
     # Match numeric token
     m = re.search(r"[-+]?\d[\d.,]*", s)
     if not m:
@@ -83,18 +102,32 @@ def parse_locale_number(text: str) -> Optional[float]:
         if len(parts) > 2:
             num = num.replace(".", "")
     try:
-        val = float(num)
+        val = float(num) * multiplier
         return val if math.isfinite(val) else None
     except ValueError:
         return None
 
 
+def _parse_short_year(year_tok: str) -> int:
+    y = int(year_tok.lstrip("'"))
+    if y < 100:
+        return y + (2000 if y < 70 else 1900)
+    return y
+
+
 def parse_flexible_date(text: str) -> Optional[pd.Timestamp]:
-    """Parse German/Swiss/English date strings into a pandas Timestamp."""
+    """Parse German/Swiss/English date strings (including Highcharts formats) into a pandas Timestamp."""
     if text is None:
         return None
-    s = str(text).strip()
-    if not s:
+    s = (
+        str(text)
+        .replace("\xa0", " ")
+        .replace("\u200b", "")
+        .replace("\u2019", "'")
+        .replace("’", "'")
+        .strip()
+    )
+    if not s or not re.search(r"\d", s):
         return None
 
     # Quarter format: Q1 2024 or 2024 Q1
@@ -105,17 +138,20 @@ def parse_flexible_date(text: str) -> Optional[pd.Timestamp]:
         month = (q - 1) * 3 + 1
         return pd.Timestamp(year=y, month=month, day=1)
 
-    # German textual date: "1. Januar 2003" or "30. Nov 2026" or "Nov 2026"
+    # Textual date: "1. Januar 2003", "30. Nov 2026", "15 Jan '24", "Jan '24", "Jan. 2024"
     gm = re.match(
-        r"^(?:(\d{1,2})\.\s*)?([A-Za-zäöüÄÖÜ]+)\s+(\d{4})$",
+        r"^(?:(\d{1,2})\.?\s+)?([A-Za-zäöüÄÖÜ]+)\.?\s+(?:'(\d{2})|(\d{4}))$",
         s,
     )
     if gm:
         day = int(gm.group(1)) if gm.group(1) else 1
         mon_str = gm.group(2).lower()
-        year = int(gm.group(3))
+        year = _parse_short_year(gm.group(3)) if gm.group(3) else int(gm.group(4))
         if mon_str in GERMAN_MONTHS:
-            return pd.Timestamp(year=year, month=GERMAN_MONTHS[mon_str], day=day)
+            try:
+                return pd.Timestamp(year=year, month=GERMAN_MONTHS[mon_str], day=day)
+            except ValueError:
+                return None
 
     # Pure year: "2024"
     if re.match(r"^(19|20)\d{2}$", s):
@@ -142,11 +178,85 @@ def parse_flexible_date(text: str) -> Optional[pd.Timestamp]:
     try:
         dayfirst = bool(re.match(r"^\d{1,2}\.\d{1,2}\.\d{4}", s))
         ts = pd.to_datetime(s, dayfirst=dayfirst, errors="coerce")
-        if pd.notna(ts):
+        if pd.notna(ts) and 1900 <= ts.year <= 2200:
             return pd.Timestamp(ts)
     except Exception:
         return None
     return None
+
+
+def _parse_yearless_month_day(text: str) -> Optional[tuple[int, int]]:
+    """Parse Highcharts yearless ticks like 'Feb', 'Mrz.', '15. Jan', or '15 Jan' -> (month, day)."""
+    s = str(text or "").replace("\xa0", " ").replace("\u200b", "").strip()
+    m = re.match(r"^(?:(\d{1,2})\.?\s+)?([A-Za-zäöüÄÖÜ]+)\.?$", s)
+    if not m:
+        return None
+    day = int(m.group(1)) if m.group(1) else 1
+    mon = GERMAN_MONTHS.get(m.group(2).lower())
+    if mon is None or not (1 <= day <= 31):
+        return None
+    return (mon, day)
+
+
+def resolve_date_tick_sequence(
+    ticks: list[tuple[float, str]],
+    context_text: str = "",
+) -> list[tuple[float, pd.Timestamp]]:
+    """Parse an ordered sequence of X-ticks, propagating years across yearless Highcharts month labels."""
+    if not ticks:
+        return []
+    ordered = sorted(ticks, key=lambda item: item[0])
+    parsed: list[Optional[pd.Timestamp]] = [parse_flexible_date(lbl) for _, lbl in ordered]
+    yearless: list[Optional[tuple[int, int]]] = [
+        None if p is not None else _parse_yearless_month_day(lbl)
+        for (_, lbl), p in zip(ordered, parsed)
+    ]
+
+    # If no tick has a full year, check context_text for a standalone 4-digit anchor year
+    anchor_year: Optional[int] = None
+    if all(p is None for p in parsed) and sum(1 for y in yearless if y is not None) >= 2 and context_text:
+        ym = re.search(r"\b((?:19|20)\d{2})\b", context_text)
+        if ym:
+            anchor_year = int(ym.group(1))
+
+    if any(p is not None for p in parsed) or anchor_year is not None:
+        # Forward pass to fill yearless ticks after an anchored tick
+        cur_year = anchor_year
+        prev_month: Optional[int] = None
+        for i in range(len(ordered)):
+            p = parsed[i]
+            if p is not None:
+                cur_year = p.year
+                prev_month = p.month
+            elif yearless[i] is not None and cur_year is not None:
+                mon, day = yearless[i]
+                if prev_month is not None and mon < prev_month:
+                    cur_year += 1
+                prev_month = mon
+                try:
+                    parsed[i] = pd.Timestamp(year=cur_year, month=mon, day=day)
+                except ValueError:
+                    pass
+
+        # Backward pass for yearless ticks preceding the first anchored tick
+        next_year: Optional[int] = None
+        next_month: Optional[int] = None
+        for i in range(len(ordered) - 1, -1, -1):
+            p = parsed[i]
+            if p is not None:
+                next_year = p.year
+                next_month = p.month
+            elif yearless[i] is not None and next_year is not None:
+                mon, day = yearless[i]
+                if next_month is not None and mon > next_month:
+                    next_year -= 1
+                next_month = mon
+                try:
+                    parsed[i] = pd.Timestamp(year=next_year, month=mon, day=day)
+                except ValueError:
+                    pass
+
+    return [(pos, ts) for (pos, _), ts in zip(ordered, parsed) if ts is not None]
 
 
 def extract_date_range_from_text(text: str) -> tuple[Optional[str], Optional[str]]:
@@ -226,8 +336,8 @@ def calibrate_series(
             is_date = False
             x_min_num, x_max_num = 0.0, 100.0
         else:
-            x_min_num = ts_start.value / 1e9  # seconds since epoch
-            x_max_num = ts_end.value / 1e9
+            x_min_num = (ts_start - pd.Timestamp("1970-01-01")).total_seconds()
+            x_max_num = (ts_end - pd.Timestamp("1970-01-01")).total_seconds()
     else:
         x_min_num = parse_locale_number(config.x_start)
         x_max_num = parse_locale_number(config.x_end)
@@ -309,7 +419,11 @@ def calibrate_series(
                     df[interp_cols] = df[interp_cols].interpolate(method="time", limit_area="inside")
         df.index.name = "Datum"
         df = df.reset_index()
-        df["Datum"] = pd.to_datetime(df["Datum"]).dt.normalize()
+        dt_col = pd.to_datetime(df["Datum"])
+        if (dt_col.dt.hour == 0).all() and (dt_col.dt.minute == 0).all() and (dt_col.dt.second == 0).all():
+            df["Datum"] = dt_col.dt.normalize()
+        else:
+            df["Datum"] = dt_col.dt.floor("s")
     else:
         df = pd.concat(series_frames, axis=1).sort_index()
         if len(series_frames) > 1 and len(df) > 2:
@@ -337,7 +451,7 @@ def _calibrate_categorical(
         y_lo = config.y2_min if use_y2 else config.y_min
         y_hi = config.y2_max if use_y2 else config.y_max
 
-        for pt_idx, (_, y_px) in enumerate(rs.points):
+        for pt_idx, (x_px, y_px) in enumerate(rs.points):
             cat = (
                 rs.categories[pt_idx]
                 if pt_idx < len(rs.categories)
@@ -346,7 +460,14 @@ def _calibrate_categorical(
             if cat not in all_rows:
                 all_rows[cat] = {}
                 ordered_cats.append(cat)
-            val = map_pixel_to_y(y_px, bounds, y_lo, y_hi, config.y_inverted, config.y_log)
+            if rs.is_horizontal:
+                frac = (x_px - bounds.x_min_px) / bounds.width
+                if config.y_log and y_lo > 0 and y_hi > 0:
+                    val = 10.0 ** (math.log10(y_lo) + frac * (math.log10(y_hi) - math.log10(y_lo)))
+                else:
+                    val = y_lo + frac * (y_hi - y_lo)
+            else:
+                val = map_pixel_to_y(y_px, bounds, y_lo, y_hi, config.y_inverted, config.y_log)
             all_rows[cat][name] = round(val, 4)
 
     rows = []
@@ -441,6 +562,8 @@ def infer_axis_calibration(
     chart_type: str = "line",
     explicit_x_ticks: list[tuple[float, str]] | None = None,
     explicit_y_ticks: list[tuple[float, str]] | None = None,
+    explicit_y2_ticks: list[tuple[float, str]] | None = None,
+    horizontal_bars: bool = False,
 ) -> tuple[CalibrationConfig, dict[str, Any]]:
     """Infer X/Y axis types and min/max limits via tick-center regression."""
     grid_ys = grid_y_positions or []
@@ -459,7 +582,13 @@ def infer_axis_calibration(
         for py, txt in explicit_y_ticks:
             val = parse_locale_number(txt)
             if val is not None:
-                y_left.append((py, val, txt))
+                y_left.append((_snap_y(py), val, txt))
+
+    if explicit_y2_ticks:
+        for py, txt in explicit_y2_ticks:
+            val = parse_locale_number(txt)
+            if val is not None:
+                y_right.append((_snap_y(py), val, txt))
 
     for t in text_items:
         cx, cy, txt = t["cx"], t["cy"], t["text"]
@@ -469,7 +598,11 @@ def infer_axis_calibration(
                 val = parse_locale_number(txt)
                 if val is not None:
                     y_left.append((_snap_y(cy), val, txt))
-            elif cx >= bounds.x_max_px - 15.0 and bounds.y_min_px - 15.0 <= cy <= bounds.y_max_px + 8.0:
+            elif (
+                not explicit_y2_ticks
+                and cx >= bounds.x_max_px - 15.0
+                and bounds.y_min_px - 15.0 <= cy <= bounds.y_max_px + 8.0
+            ):
                 val = parse_locale_number(txt)
                 if val is not None:
                     y_right.append((_snap_y(cy), val, txt))
@@ -480,9 +613,45 @@ def infer_axis_calibration(
         ):
             bottom_candidates.append(t)
 
-    # Fit Y axis via regression over tick positions
+    # Fit Y axis via regression over tick positions (or X value axis for horizontal bars)
     y_min, y_max = 0.0, 100.0
     r2_y: Optional[float] = None
+    if horizontal_bars and explicit_x_ticks:
+        val_samples = [
+            (px, val)
+            for px, txt in explicit_x_ticks
+            for val in [parse_locale_number(txt)]
+            if val is not None
+        ]
+        if len(val_samples) >= 2:
+            fit_h = fit_linear_axis_with_r2(val_samples)
+            if fit_h is not None:
+                sx_v, ix_v, r2_y = fit_h
+                v_left = sx_v * bounds.x_min_px + ix_v
+                v_right = sx_v * bounds.x_max_px + ix_v
+                y_min = round(min(v_left, v_right), 4)
+                y_max = round(max(v_left, v_right), 4)
+            else:
+                vals = [v[1] for v in val_samples]
+                y_min, y_max = min(vals), max(vals)
+        x_ticks_row = [{"cx": px, "text": txt} for px, txt in explicit_x_ticks]
+        cal = CalibrationConfig(
+            plot_bounds=bounds,
+            x_type="category",
+            x_start="0",
+            x_end="100",
+            y_min=y_min,
+            y_max=y_max,
+            y_inverted=False,
+        )
+        ticks_summary: dict[str, Any] = {
+            "x_ticks": [t["text"] for t in x_ticks_row],
+            "y_ticks": [t[2] for t in y_left],
+        }
+        if r2_y is not None:
+            ticks_summary["r2_y"] = round(r2_y, 6)
+        return cal, ticks_summary
+
     if len(y_left) >= 2:
         fit_y = fit_linear_axis_with_r2([(py, val) for py, val, _ in y_left])
         if fit_y is not None:
@@ -528,6 +697,7 @@ def infer_axis_calibration(
                 1
                 for item in row
                 if parse_flexible_date(item["text"]) is not None
+                or _parse_yearless_month_day(item["text"]) is not None
                 or parse_locale_number(item["text"]) is not None
             )
             if parsed_cnt >= 2:
@@ -543,11 +713,16 @@ def infer_axis_calibration(
     r2_x: Optional[float] = None
 
     if len(x_ticks_row) >= 2:
-        parsed_dates = [(t["cx"], parse_flexible_date(t["text"])) for t in x_ticks_row]
-        valid_dates = [(cx, d) for cx, d in parsed_dates if d is not None]
+        valid_dates = resolve_date_tick_sequence(
+            [(t["cx"], t["text"]) for t in x_ticks_row],
+            context_text=context_text,
+        )
         if len(valid_dates) >= 2:
             x_type = "date"
-            fit_x = fit_linear_axis_with_r2([(cx, d.value / 1e9) for cx, d in valid_dates])
+            epoch = pd.Timestamp("1970-01-01")
+            fit_x = fit_linear_axis_with_r2(
+                [(cx, (d - epoch).total_seconds()) for cx, d in valid_dates]
+            )
             if fit_x is not None:
                 sx, ix, r2_x = fit_x
                 t_start = sx * bounds.x_min_px + ix
@@ -557,7 +732,7 @@ def infer_axis_calibration(
             else:
                 x_start = valid_dates[0][1].strftime("%Y-%m-%d")
                 x_end = valid_dates[-1][1].strftime("%Y-%m-%d")
-        else:
+        elif chart_type != "bar":
             parsed_nums = [(t["cx"], parse_locale_number(t["text"])) for t in x_ticks_row]
             valid_nums = [(cx, n) for cx, n in parsed_nums if n is not None]
             if len(valid_nums) >= 2:

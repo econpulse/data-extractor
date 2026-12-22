@@ -57,12 +57,14 @@ def extract_from_markup(markup: str, label_prefix: str = "Eingefügtes SVG/HTML"
     idx = 0
     for svg in svgs:
         svg_str = str(svg)
-        # Skip tiny UI icons (usually < 3 paths and small explicit width/height)
+        # Skip tiny UI icons (usually < 3 paths and small explicit width/height), never skip Highcharts SVGs
+        cls_str = " ".join(svg.get("class", [])) if isinstance(svg.get("class"), list) else str(svg.get("class", ""))
+        is_hc = "highcharts-root" in cls_str.lower()
         w_attr = svg.get("width", "")
         h_attr = svg.get("height", "")
-        if _is_small_icon_dims(w_attr, h_attr):
+        if not is_hc and _is_small_icon_dims(w_attr, h_attr):
             continue
-        if len(svg.find_all(["path", "polyline", "rect", "circle", "line"])) < 2:
+        if not is_hc and len(svg.find_all(["path", "polyline", "rect", "circle", "line"])) < 2:
             continue
         idx += 1
         cand = parse_svg_to_candidate(
@@ -538,14 +540,23 @@ async def _extract_with_playwright(
                         clone.setAttribute('width', String(Math.round(rect.width)));
                         clone.setAttribute('height', String(Math.round(rect.height)));
 
-                        // Copy computed stroke/fill onto primitives so external CSS is preserved
-                        const origEls = svg.querySelectorAll('path, polyline, polygon, line, rect, circle, text');
-                        const cloneEls = clone.querySelectorAll('path, polyline, polygon, line, rect, circle, text');
+                        // Copy computed stroke/fill/opacity onto primitives & groups so external CSS is preserved
+                        const origEls = svg.querySelectorAll('g, path, polyline, polygon, line, rect, circle, ellipse, text');
+                        const cloneEls = clone.querySelectorAll('g, path, polyline, polygon, line, rect, circle, ellipse, text');
                         for (let j = 0; j < origEls.length && j < cloneEls.length; j++) {
                             const cs = window.getComputedStyle(origEls[j]);
-                            if (cs.stroke && cs.stroke !== 'none') cloneEls[j].setAttribute('stroke', cs.stroke);
-                            if (cs.fill && cs.fill !== 'none') cloneEls[j].setAttribute('fill', cs.fill);
-                            if (cs.display === 'none' || cs.visibility === 'hidden') {
+                            const tag = origEls[j].tagName.toLowerCase();
+                            if (tag !== 'g') {
+                                if (cs.stroke && cs.stroke !== 'none') cloneEls[j].setAttribute('stroke', cs.stroke);
+                                if (cs.fill && cs.fill !== 'none') cloneEls[j].setAttribute('fill', cs.fill);
+                                if (cs.strokeOpacity && parseFloat(cs.strokeOpacity) <= 0.05) {
+                                    cloneEls[j].setAttribute('stroke-opacity', cs.strokeOpacity);
+                                }
+                                if (cs.fillOpacity && parseFloat(cs.fillOpacity) <= 0.05) {
+                                    cloneEls[j].setAttribute('fill-opacity', cs.fillOpacity);
+                                }
+                            }
+                            if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) {
                                 cloneEls[j].setAttribute('display', 'none');
                             }
                         }

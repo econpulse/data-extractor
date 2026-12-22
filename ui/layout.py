@@ -353,7 +353,7 @@ def build_app_ui(workspace_dir: Path) -> ui.Tag:
               }
               var cd = e.clipboardData;
               if (!cd) return;
-              var txt = cd.getData('text/plain') || '';
+              var txt = cd.getData('text/plain') || cd.getData('text/html') || '';
               if (handleClipboardItems(cd.items, txt)) {
                 e.preventDefault();
               }

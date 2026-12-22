@@ -28,6 +28,8 @@ def test_parse_locale_number():
     assert parse_locale_number("-2.5k") == -2500.0
     assert parse_locale_number("1,5 Mio.") == 1500000.0
     assert parse_locale_number("500 bps") == 500.0
+    assert parse_locale_number("-25ppt") == -25.0
+    assert parse_locale_number("+15ppt") == 15.0
     assert parse_locale_number("") is None
 
 
@@ -37,6 +39,9 @@ def test_parse_flexible_date_and_range():
     assert parse_flexible_date("Q3 2025") == pd.Timestamp("2025-07-01")
     assert parse_flexible_date("Jan '24") == pd.Timestamp("2024-01-01")
     assert parse_flexible_date("15. Okt. '23") == pd.Timestamp("2023-10-15")
+    assert parse_flexible_date("Oct-26") == pd.Timestamp("2026-10-01")
+    assert parse_flexible_date("'02") == pd.Timestamp("2002-01-01")
+    assert parse_flexible_date("'99") == pd.Timestamp("1999-01-01")
     seq = resolve_date_tick_sequence(
         [(10.0, "Nov"), (60.0, "Dez"), (110.0, "2025"), (160.0, "Feb")]
     )

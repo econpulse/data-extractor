@@ -62,6 +62,7 @@ class RawSeries:
     is_bar: bool = False
     is_scatter: bool = False
     is_horizontal: bool = False
+    is_stacked: bool = False
 
 
 @dataclass

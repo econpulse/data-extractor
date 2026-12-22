@@ -53,7 +53,7 @@ def parse_locale_number(text: str) -> Optional[float]:
         return None
     # Replace unicode minus and apostrophe thousands separators, strip common currencies/units
     s = s.replace("\u2212", "-").replace("–", "-").replace("'", "").replace("\u2019", "")
-    s = re.sub(r"(?:CHF|EUR|USD|bps|[%€$])+", "", s, flags=re.IGNORECASE).strip()
+    s = re.sub(r"(?:CHF|EUR|USD|bps|ppt|pp|[%€$])+", "", s, flags=re.IGNORECASE).strip()
 
     # Check for trailing SI / Highcharts magnitude suffixes (k, Tsd., M, Mio., Mrd., B, bn)
     multiplier = 1.0
@@ -138,9 +138,9 @@ def parse_flexible_date(text: str) -> Optional[pd.Timestamp]:
         month = (q - 1) * 3 + 1
         return pd.Timestamp(year=y, month=month, day=1)
 
-    # Textual date: "1. Januar 2003", "30. Nov 2026", "15 Jan '24", "Jan '24", "Jan. 2024"
+    # Textual date: "1. Januar 2003", "30. Nov 2026", "15 Jan '24", "Jan '24", "Oct-26", "Sep'23"
     gm = re.match(
-        r"^(?:(\d{1,2})\.?\s+)?([A-Za-zäöüÄÖÜ]+)\.?\s+(?:'(\d{2})|(\d{4}))$",
+        r"^(?:(\d{1,2})\.?\s+)?([A-Za-zäöüÄÖÜ]+)\.?(?:\s*[-/']\s*|\s+)(?:'?(\d{2})|(\d{4}))$",
         s,
     )
     if gm:
@@ -152,6 +152,11 @@ def parse_flexible_date(text: str) -> Optional[pd.Timestamp]:
                 return pd.Timestamp(year=year, month=GERMAN_MONTHS[mon_str], day=day)
             except ValueError:
                 return None
+
+    # Apostrophe 2-digit year: "'02", "'26", "'99"
+    sy_m = re.match(r"^'(\d{2})$", s)
+    if sy_m:
+        return pd.Timestamp(year=_parse_short_year(sy_m.group(1)), month=1, day=1)
 
     # Pure year: "2024"
     if re.match(r"^(19|20)\d{2}$", s):
@@ -356,7 +361,7 @@ def calibrate_series(
         if name in used_names:
             name = f"{name} ({idx + 1})"
         used_names.add(name)
-        if rs.is_scatter:
+        if rs.is_scatter or rs.is_bar:
             scatter_cols.add(name)
 
         pts = sorted(rs.points, key=lambda p: p[0])
@@ -592,14 +597,14 @@ def infer_axis_calibration(
 
     for t in text_items:
         cx, cy, txt = t["cx"], t["cy"], t["text"]
-        if not explicit_y_ticks:
+        if explicit_y_ticks is None:
             # Strictly exclude text below plot bottom (+8 px) so bottom-left X-axis years don't leak into Y ticks
             if cx <= bounds.x_min_px + 15.0 and bounds.y_min_px - 15.0 <= cy <= bounds.y_max_px + 8.0:
                 val = parse_locale_number(txt)
                 if val is not None:
                     y_left.append((_snap_y(cy), val, txt))
             elif (
-                not explicit_y2_ticks
+                explicit_y2_ticks is None
                 and cx >= bounds.x_max_px - 15.0
                 and bounds.y_min_px - 15.0 <= cy <= bounds.y_max_px + 8.0
             ):
@@ -607,9 +612,10 @@ def infer_axis_calibration(
                 if val is not None:
                     y_right.append((_snap_y(cy), val, txt))
         if (
-            not explicit_x_ticks
-            and bounds.y_max_px - 8.0 <= cy <= bounds.y_max_px + 110.0
+            explicit_x_ticks is None
+            and bounds.y_max_px - 2.0 <= cy <= bounds.y_max_px + 110.0
             and bounds.x_min_px - 60.0 <= cx <= bounds.x_max_px + 60.0
+            and not (cy <= bounds.y_max_px + 4.0 and (cx <= bounds.x_min_px - 2.0 or cx >= bounds.x_max_px + 2.0))
         ):
             bottom_candidates.append(t)
 
@@ -646,7 +652,11 @@ def infer_axis_calibration(
         )
         ticks_summary: dict[str, Any] = {
             "x_ticks": [t["text"] for t in x_ticks_row],
-            "y_ticks": [t[2] for t in y_left],
+            "y_ticks": (
+                [txt for _, txt in explicit_y_ticks]
+                if explicit_y_ticks
+                else [t[2] for t in y_left]
+            ),
         }
         if r2_y is not None:
             ticks_summary["r2_y"] = round(r2_y, 6)
@@ -692,17 +702,24 @@ def infer_axis_calibration(
                 rows_clustered.append([t])
             else:
                 rows_clustered[-1].append(t)
+        best_row: Optional[list[dict]] = None
+        best_score = (0, 0)
         for row in rows_clustered:
-            parsed_cnt = sum(
+            date_cnt = sum(
                 1
                 for item in row
                 if parse_flexible_date(item["text"]) is not None
                 or _parse_yearless_month_day(item["text"]) is not None
-                or parse_locale_number(item["text"]) is not None
             )
+            num_cnt = sum(1 for item in row if parse_locale_number(item["text"]) is not None)
+            parsed_cnt = max(date_cnt, num_cnt)
             if parsed_cnt >= 2:
-                x_ticks_row = sorted(row, key=lambda item: item["cx"])
-                break
+                score = (1 if date_cnt >= 2 else 0, parsed_cnt)
+                if score > best_score:
+                    best_score = score
+                    best_row = row
+        if best_row is not None:
+            x_ticks_row = sorted(best_row, key=lambda item: item["cx"])
         if not x_ticks_row and rows_clustered:
             cat_row = max(rows_clustered, key=len)
             if len(cat_row) >= 3:

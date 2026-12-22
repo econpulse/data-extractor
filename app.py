@@ -404,6 +404,7 @@ def server(input, output, session):
                     is_bar=rs.is_bar,
                     is_scatter=rs.is_scatter,
                     is_horizontal=rs.is_horizontal,
+                    is_stacked=rs.is_stacked,
                 )
             )
         return renamed

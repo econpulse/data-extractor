@@ -83,6 +83,8 @@ def build_plotly_figure(
     series_by_name = {rs.name: rs for rs in raw_series}
 
     has_secondary = any(rs.y_axis == "secondary" for rs in raw_series)
+    has_horizontal = any(rs.is_horizontal for rs in raw_series)
+    has_stacked = any(rs.is_stacked for rs in raw_series)
     for idx, col in enumerate(df.columns[1:]):
         rs = series_by_name.get(str(col))
         if rs is None and idx < len(raw_series):
@@ -138,14 +140,18 @@ def build_plotly_figure(
 
     layout_kwargs: dict = dict(
         title=title,
-        xaxis_title=str(x_col),
-        yaxis_title="Wert (Links)" if has_secondary else "Wert",
+        xaxis_title="Wert" if has_horizontal else str(x_col),
+        yaxis_title=str(x_col) if has_horizontal else ("Wert (Links)" if has_secondary else "Wert"),
         template="plotly_white",
-        hovermode="x unified",
+        hovermode="y unified" if has_horizontal else "x unified",
         height=480,
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
         margin=dict(l=50, r=50 if has_secondary else 30, t=70, b=50),
     )
+    if has_horizontal:
+        layout_kwargs["yaxis"] = dict(autorange="reversed")
+    if has_stacked:
+        layout_kwargs["barmode"] = "relative"
     if has_secondary:
         layout_kwargs["yaxis2"] = dict(
             title="Wert (Rechts)",

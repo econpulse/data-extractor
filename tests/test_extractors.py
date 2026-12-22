@@ -11,6 +11,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 from PIL import Image
 
 from core.calibration import calibrate_series
@@ -24,6 +25,7 @@ from extractors.web_extractor import (
 )
 
 SAMPLE_PDF = Path(__file__).resolve().parent.parent / "20261202 UBS - Schweizer indirekte Immobilienanlagen.pdf"
+FMS_PDF = Path(__file__).resolve().parent.parent / "2026-11-17 FundManagerSurvey.pdf"
 
 
 def test_svg_line_chart_extraction():
@@ -626,3 +628,126 @@ def test_highcharts_svg_unbound_prefixes_and_entities():
     assert not warns
     assert round(float(df.iloc[0, 1]), 1) == 0.0
     assert round(float(df.iloc[-1, 1]), 1) == 100.0
+
+
+def test_synthetic_pdf_horizontal_diverging_bar_chart():
+    import pymupdf as fitz
+
+    doc = fitz.open()
+    page = doc.new_page(width=600, height=360)
+    # Zero baseline at x=260; scale: -40 at x=140, +40 at x=380 (3 px per unit)
+    page.draw_line(fitz.Point(260, 50), fitz.Point(260, 210), color=(0, 0, 0), width=1)
+    bars = [
+        ("Alpha", 30.0, (0.01, 0.13, 0.41)),
+        ("Beta", 15.0, (0.01, 0.13, 0.41)),
+        ("Gamma", -10.0, (0.77, 0.07, 0.19)),
+        ("Delta", -25.0, (0.77, 0.07, 0.19)),
+    ]
+    for i, (lbl, val, col) in enumerate(bars):
+        y0 = 60 + i * 36
+        y1 = y0 + 18
+        if val >= 0:
+            rect = fitz.Rect(260, y0, 260 + val * 3.0, y1)
+        else:
+            rect = fitz.Rect(260 + val * 3.0, y0, 260, y1)
+        page.draw_rect(rect, color=None, fill=col)
+        page.insert_text(fitz.Point(70, y0 + 13), lbl, fontsize=10)
+
+    for tick_v in (-40, -20, 0, 20, 40):
+        tx = 260 + tick_v * 3.0 - 6
+        page.insert_text(fitz.Point(tx, 230), str(tick_v), fontsize=9)
+
+    pdf_bytes = doc.tobytes()
+    cands = extract_pdf_page_candidates(pdf_bytes, 1)
+    vec_cands = [c for c in cands if "_vector" in c.candidate_id]
+    assert len(vec_cands) == 1
+    cand = vec_cands[0]
+    assert cand.chart_type == "bar"
+    assert len(cand.raw_series) == 1
+    assert cand.raw_series[0].is_horizontal is True
+    assert cand.raw_series[0].categories == ["Alpha", "Beta", "Gamma", "Delta"]
+
+    df, warns = calibrate_series(cand.raw_series, cand.suggested_calibration)
+    assert not warns
+    assert list(df["Kategorie"]) == ["Alpha", "Beta", "Gamma", "Delta"]
+    vals = df.iloc[:, 1].tolist()
+    assert abs(vals[0] - 30.0) < 1.5
+    assert abs(vals[1] - 15.0) < 1.5
+    assert abs(vals[2] - (-10.0)) < 1.5
+    assert abs(vals[3] - (-25.0)) < 1.5
+
+
+@pytest.mark.skipif(not FMS_PDF.exists(), reason="Optional local FundManagerSurvey PDF not present")
+def test_fms_survey_pdf_multi_chart_and_bar_extraction():
+    assert FMS_PDF.exists(), "FundManagerSurvey PDF missing from workspace"
+    pdf_bytes = FMS_PDF.read_bytes()
+
+    # Page 2: Line chart + 100% stacked vertical bar chart (with matched legend names, no spurious Y2)
+    p2 = extract_pdf_page_candidates(pdf_bytes, 2)
+    assert len(p2) == 2
+    assert p2[0].chart_type == "line"
+    assert p2[1].chart_type == "bar"
+    assert [s.name for s in p2[1].raw_series] == ["No landing", "Soft landing", "Hard landing"]
+    assert all(s.is_stacked for s in p2[1].raw_series)
+    assert p2[1].suggested_calibration.y2_enabled is False
+
+    # Page 5: 3 grouped horizontal bar charts (Chart 10, 11, 12)
+    p5 = extract_pdf_page_candidates(pdf_bytes, 5)
+    assert len(p5) == 3
+    for cand in p5:
+        assert cand.chart_type == "bar"
+        assert all(s.is_horizontal for s in cand.raw_series)
+        assert [s.name for s in cand.raw_series] == ["Nov-26", "Oct-26", "Sep-26"]
+    df10, warns10 = calibrate_series(p5[0].raw_series, p5[0].suggested_calibration)
+    assert not warns10
+    assert df10.iloc[0]["Kategorie"] == "AI bubble"
+    assert 33.0 <= float(df10.iloc[0]["Nov-26"]) <= 34.5
+
+    # Page 7: Vertical bar time series (Chart 16) + 2 diverging horizontal bar charts (Chart 17, 18)
+    p7 = extract_pdf_page_candidates(pdf_bytes, 7)
+    assert len(p7) == 3
+    assert p7[0].suggested_calibration.x_type == "date"
+    assert p7[1].raw_series[0].is_horizontal is True
+    df17, _ = calibrate_series(p7[1].raw_series, p7[1].suggested_calibration)
+    assert len(df17) == 24
+    assert df17.iloc[0]["Kategorie"] == "Discretionary"
+    assert float(df17.iloc[0].iloc[1]) > 13.5
+    assert df17.iloc[-1]["Kategorie"] == "Tech"
+    assert float(df17.iloc[-1].iloc[1]) < -22.0
+
+    # Page 12: Horizontal timeline bar chart (185 monthly bars, quarterly date labels)
+    p12 = extract_pdf_page_candidates(pdf_bytes, 12)
+    assert len(p12) == 1
+    assert p12[0].raw_series[0].is_horizontal is True
+    df12, _ = calibrate_series(p12[0].raw_series, p12[0].suggested_calibration)
+    assert len(df12) == 185
+    assert str(df12.iloc[0]["Kategorie"]).startswith("2026-10")
+
+    # Page 14: Table only (no spurious vector bar chart from table header shading)
+    p14 = extract_pdf_page_candidates(pdf_bytes, 14)
+    assert len(p14) == 1
+    assert p14[0].chart_type == "table"
+
+    # Page 17: Dual-axis line chart (Chart 35) + 7-series pos/neg stacked bar chart (Chart 36)
+    p17 = extract_pdf_page_candidates(pdf_bytes, 17)
+    assert len(p17) == 2
+    assert p17[0].suggested_calibration.x_type == "date"
+    assert p17[0].suggested_calibration.y2_enabled is True
+    assert len(p17[1].raw_series) == 7
+    assert all(s.is_stacked for s in p17[1].raw_series)
+    assert p17[1].suggested_calibration.x_type == "date"
+
+    # Page 23: Diverging horizontal bar (Chart 51) + 2 combo vertical bar+line charts (Chart 52, 53)
+    p23 = extract_pdf_page_candidates(pdf_bytes, 23)
+    assert len(p23) == 3
+    df51, _ = calibrate_series(p23[0].raw_series, p23[0].suggested_calibration)
+    assert df51.iloc[0]["Kategorie"] == "Pharma"
+    assert 33.5 <= float(df51.iloc[0].iloc[1]) <= 35.0
+    assert df51.iloc[-1]["Kategorie"] == "Discretionary"
+    assert -21.0 <= float(df51.iloc[-1].iloc[1]) <= -19.0
+
+    c52 = p23[1]
+    assert c52.suggested_calibration.x_type == "date"
+    assert c52.suggested_calibration.y2_enabled is True
+    assert any(s.is_bar and s.y_axis == "primary" for s in c52.raw_series)
+    assert any((not s.is_bar) and s.y_axis == "secondary" for s in c52.raw_series)
